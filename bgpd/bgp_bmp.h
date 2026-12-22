@@ -268,6 +268,13 @@ struct bmp_bgp_peer {
 
 	uint8_t *open_tx;
 	size_t open_tx_len;
+
+	/* Last NOTIFICATION received, header included, and which struct peer
+	 * received it (qobj_node.nid).
+	 */
+	uint8_t *notify_rx;
+	size_t notify_rx_len;
+	uint64_t notify_rx_peerid;
 };
 
 /* per struct bgp * data */

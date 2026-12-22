@@ -71,6 +71,7 @@ DEFINE_MTYPE_STATIC(BMP, BMP,		"BMP instance state");
 DEFINE_MTYPE_STATIC(BMP, BMP_MIRRORQ,	"BMP route mirroring buffer");
 DEFINE_MTYPE_STATIC(BMP, BMP_PEER,	"BMP per BGP peer data");
 DEFINE_MTYPE_STATIC(BMP, BMP_OPEN,	"BMP stored BGP OPEN message");
+DEFINE_MTYPE_STATIC(BMP, BMP_NOTIFY, "BMP stored BGP NOTIFICATION message");
 DEFINE_MTYPE_STATIC(BMP, BMP_IMPORTED_BGP, "BMP imported BGP instance");
 
 DEFINE_QOBJ_TYPE(bmp_targets);
@@ -457,6 +458,40 @@ static void bmp_notify_put(struct stream *s, struct bgp_notify *nfy)
 			+ sizeof(marker));
 }
 
+static void bmp_notify_rx_clear(struct bmp_bgp_peer *bbpeer)
+{
+	XFREE(MTYPE_BMP_NOTIFY, bbpeer->notify_rx);
+	bbpeer->notify_rx_len = 0;
+	bbpeer->notify_rx_peerid = 0;
+}
+
+/* The copy outlives the Peer Down of its session: a BMP session that connects
+ * later gets a Peer Down for each peer that is down.
+ */
+static void bmp_notify_rx_save(struct bmp_bgp_peer *bbpeer, struct peer *peer,
+			       struct stream *packet, size_t size)
+{
+	bmp_notify_rx_clear(bbpeer);
+	bbpeer->notify_rx = XMALLOC(MTYPE_BMP_NOTIFY, size);
+	memcpy(bbpeer->notify_rx, packet->data, size);
+	bbpeer->notify_rx_len = size;
+	bbpeer->notify_rx_peerid = peer->qobj_node.nid;
+}
+
+/* Put the NOTIFICATION this peer received, as it came: peer->notify holds only
+ * the inner notification of a Hard Reset. A bmp_bgp_peer is looked up by the
+ * id of its struct peer, so the copy found here carries the same id.
+ */
+static void bmp_notify_rx_put(struct stream *s, struct peer *peer)
+{
+	struct bmp_bgp_peer *bbpeer = bmp_bgp_peer_find(peer->qobj_node.nid);
+
+	if (bbpeer && bbpeer->notify_rx && bbpeer->notify_rx_peerid == peer->qobj_node.nid)
+		stream_put(s, bbpeer->notify_rx, bbpeer->notify_rx_len);
+	else
+		bmp_notify_put(s, &peer->notify);
+}
+
 /* send peer up/down for peer based on down boolean value
  * returns the message to send or NULL if the peer_distinguisher is not
  * available
@@ -578,7 +613,7 @@ static struct stream *bmp_peerstate(struct peer *peer, bool down)
 			switch (peer->last_reset) {
 			case PEER_DOWN_NOTIFY_RECEIVED:
 				type = BMP_PEERDOWN_REMOTE_NOTIFY;
-				bmp_notify_put(s, &peer->notify);
+				bmp_notify_rx_put(s, peer);
 				break;
 			case PEER_DOWN_CLOSE_SESSION:
 				type = BMP_PEERDOWN_REMOTE_CLOSE;
@@ -819,6 +854,10 @@ static int bmp_mirror_packet(struct peer *peer, uint8_t type, bgp_size_t size,
 		bbpeer->open_rx_len = size;
 		bbpeer->open_rx = XMALLOC(MTYPE_BMP_OPEN, size);
 		memcpy(bbpeer->open_rx, packet->data, size);
+	} else if (type == BGP_MSG_NOTIFY) {
+		struct bmp_bgp_peer *bbpeer = bmp_bgp_peer_get(peer);
+
+		bmp_notify_rx_save(bbpeer, peer, packet, size);
 	}
 
 
@@ -1101,6 +1140,7 @@ static int bmp_peer_status_changed(struct peer *peer)
 		if (bbpeer) {
 			XFREE(MTYPE_BMP_OPEN, bbpeer->open_rx);
 			XFREE(MTYPE_BMP_OPEN, bbpeer->open_tx);
+			bmp_notify_rx_clear(bbpeer);
 			bmp_peerh_del(&bmp_peerh, bbpeer);
 			XFREE(MTYPE_BMP_PEER, bbpeer);
 		}
@@ -1125,6 +1165,7 @@ static int bmp_peer_status_changed(struct peer *peer)
 			bbpeer->open_rx = bbdopp->open_rx;
 			bbpeer->open_rx_len = bbdopp->open_rx_len;
 
+			bmp_notify_rx_clear(bbdopp);
 			bmp_peerh_del(&bmp_peerh, bbdopp);
 			XFREE(MTYPE_BMP_PEER, bbdopp);
 		}
@@ -2439,6 +2480,7 @@ bool bmp_bgp_update_vrf_status(enum bmp_vrf_state *vrf_state, struct bgp *bgp,
 			if (bbpeer) {
 				XFREE(MTYPE_BMP_OPEN, bbpeer->open_tx);
 				XFREE(MTYPE_BMP_OPEN, bbpeer->open_rx);
+				bmp_notify_rx_clear(bbpeer);
 				bmp_peerh_del(&bmp_peerh, bbpeer);
 				XFREE(MTYPE_BMP_PEER, bbpeer);
 			}
